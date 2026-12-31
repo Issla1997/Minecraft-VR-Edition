@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Update Modrinth-hosted contents of a Fabric .mrpack without touching overrides."""
+"""Update a Fabric Modrinth .mrpack to the newest mutually compatible Minecraft release."""
 import json
 import os
 import shutil
-import sys
 import tempfile
 import time
 import urllib.error
@@ -13,30 +12,36 @@ import zipfile
 from pathlib import Path
 
 API = "https://api.modrinth.com/v2"
-META = "https://meta.fabricmc.net/v2"
+FABRIC_META = "https://meta.fabricmc.net/v2"
 PACK = Path(os.environ.get("MRPACK_PATH", "Minecraft VR Edition.mrpack"))
-USER_AGENT = "Minecraft-VR-Edition-Updater/1.0 (GitHub Actions)"
+USER_AGENT = "Minecraft-VR-Edition-Updater/1.1"
 TIMEOUT = 30
+_cache = {}
 
 
 def get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    for attempt in range(4):
+    if url in _cache:
+        return _cache[url]
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(5):
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                result = json.loads(response.read().decode("utf-8"))
+                _cache[url] = result
+                return result
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
+                _cache[url] = None
                 return None
-            if exc.code != 429 and exc.code < 500:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 4:
                 raise
-            if attempt == 3:
-                raise
-            time.sleep(2 ** attempt)
+            retry_after = exc.headers.get("Retry-After")
+            time.sleep(float(retry_after) if retry_after and retry_after.isdigit() else 2 ** attempt)
         except (urllib.error.URLError, TimeoutError):
-            if attempt == 3:
+            if attempt == 4:
                 raise
             time.sleep(2 ** attempt)
+    return None
 
 
 def api(path, params=None):
@@ -46,173 +51,223 @@ def api(path, params=None):
     return get_json(url)
 
 
-def version_for_hash(sha1):
+def resolve_file(item):
+    sha1 = item.get("hashes", {}).get("sha1")
+    if not sha1:
+        return None
     return api("/version_file/" + urllib.parse.quote(sha1, safe=""), {"algorithm": "sha1"})
 
 
-def latest_project_version(project_id, mc_version, project_type):
+def get_project_version(project_id, mc_version, project_type):
     params = {"game_versions": json.dumps([mc_version])}
     if project_type == "mod":
         params["loaders"] = json.dumps(["fabric"])
-    versions = api("/project/" + project_id + "/version", params)
+    versions = api("/project/" + urllib.parse.quote(project_id, safe="") + "/version", params)
     if not versions:
         return None
-    # The API returns versions newest-first. Require an explicit MC match.
-    matches = [v for v in versions if mc_version in v.get("game_versions", [])]
-    return matches[0] if matches else None
+    # Modrinth returns project versions newest-first; still verify the exact filters.
+    for version in versions:
+        if mc_version not in version.get("game_versions", []):
+            continue
+        if project_type == "mod" and "fabric" not in version.get("loaders", []):
+            continue
+        return version
+    return None
 
 
-def primary_file(version):
+def choose_file(version, old_path):
     files = version.get("files", [])
     if not files:
         return None
-    return next((f for f in files if f.get("primary")), files[0])
+    old_ext = Path(old_path).suffix.lower()
+    same_extension = [item for item in files if Path(item.get("filename", "")).suffix.lower() == old_ext]
+    candidates = same_extension or files
+    return next((item for item in candidates if item.get("primary")), candidates[0])
+
+
+def compatible_fabric_loader(mc_version):
+    builds = get_json(FABRIC_META + "/versions/loader/" + urllib.parse.quote(mc_version, safe=""))
+    if not builds:
+        return None
+    return builds[0].get("loader", {}).get("version")
 
 
 def main():
     if not PACK.is_file():
-        raise SystemExit(f"ERROR: Modpack not found: {PACK}")
-    with zipfile.ZipFile(PACK, "r") as source:
+        raise SystemExit("ERROR: Modpack not found: " + str(PACK))
+
+    with zipfile.ZipFile(PACK, "r") as archive:
         try:
-            index = json.loads(source.read("modrinth.index.json"))
+            index = json.loads(archive.read("modrinth.index.json").decode("utf-8"))
         except KeyError:
-            raise SystemExit("ERROR: This .mrpack has no modrinth.index.json")
+            raise SystemExit("ERROR: The archive has no modrinth.index.json.")
 
         dependencies = index.setdefault("dependencies", {})
-        if not dependencies.get("fabric-loader"):
-            raise SystemExit("ERROR: The pack does not declare a Fabric Loader dependency.")
         old_mc = dependencies.get("minecraft")
-        if not old_mc:
-            raise SystemExit("ERROR: Minecraft dependency is missing.")
+        if not old_mc or not dependencies.get("fabric-loader"):
+            raise SystemExit("ERROR: Minecraft and Fabric Loader dependencies must both be declared.")
 
-        files = index.get("files", [])
+        indexed_files = index.get("files", [])
         projects = {}
-        unverified_mods = []
-        skipped_assets = []
+        unknown_mods = []
+        preserved_assets = []
 
-        # Resolve indexed files to their Modrinth projects using their SHA-1.
-        for item in files:
+        # Resolve every mod by its indexed SHA-1. Never guess compatibility for an
+        # unidentified mod: doing so could produce a pack that cannot launch.
+        for item in indexed_files:
             path = item.get("path", "")
-            hashes = item.get("hashes", {})
-            sha1 = hashes.get("sha1")
-            if not sha1:
-                if path.lower().startswith("mods/"):
-                    unverified_mods.append(path)
-                continue
+            category = path.split("/", 1)[0].lower()
             try:
-                old_version = version_for_hash(sha1)
+                version = resolve_file(item)
             except Exception as exc:
-                print(f"WARNING: Could not resolve {path}: {exc}")
-                old_version = None
-            if not old_version or not old_version.get("project_id"):
-                if path.lower().startswith("mods/"):
-                    unverified_mods.append(path)
-                elif path.lower().startswith(("resourcepacks/", "shaderpacks/")):
-                    skipped_assets.append(path)
+                print("WARNING: Could not resolve {}: {}".format(path, exc))
+                version = None
+
+            if not version or not version.get("project_id"):
+                if category == "mods":
+                    unknown_mods.append(path)
+                elif category in ("resourcepacks", "shaderpacks"):
+                    preserved_assets.append(path)
                 continue
-            project_id = old_version["project_id"]
+
+            project_id = version["project_id"]
             if project_id not in projects:
-                project = api("/project/" + project_id)
+                project = api("/project/" + urllib.parse.quote(project_id, safe=""))
                 if not project:
-                    if path.lower().startswith("mods/"):
-                        unverified_mods.append(path)
+                    if category == "mods":
+                        unknown_mods.append(path)
                     else:
-                        skipped_assets.append(path)
+                        preserved_assets.append(path)
                     continue
                 projects[project_id] = {
-                    "project": project,
-                    "old_version": old_version,
-                    "paths": [],
+                    "type": project.get("project_type"),
+                    "title": project.get("title", project_id),
+                    "files": [],
                 }
-            projects[project_id]["paths"].append(item)
+            projects[project_id]["files"].append(item)
 
-        if unverified_mods:
-            print("ERROR: These mod files could not be verified on Modrinth:")
-            for path in unverified_mods:
+        if unknown_mods:
+            print("ERROR: Cannot safely determine compatibility for these mod files:")
+            for path in unknown_mods:
                 print(" - " + path)
-            raise SystemExit("Refusing to upgrade Minecraft while mod compatibility is unknown.")
+            raise SystemExit("No Minecraft upgrade was made because one or more mods could not be verified.")
 
-        # Candidate Minecraft versions, newest stable first.
+        mod_projects = {
+            project_id: info for project_id, info in projects.items()
+            if info["type"] == "mod"
+        }
+        if not mod_projects:
+            raise SystemExit("ERROR: No Modrinth-hosted Fabric mods were identified in the pack.")
+
         game_versions = api("/tag/game_version")
         candidates = [
-            v["version"] for v in game_versions
-            if v.get("version_type") == "release" and v.get("version")
+            entry["version"] for entry in (game_versions or [])
+            if entry.get("version_type") == "release" and entry.get("version")
         ]
         candidates = list(dict.fromkeys(candidates))
-        # Prefer versions no older than the pack's current MC version where possible.
+
+        # The Modrinth list is newest-first. Restrict to the current release and
+        # newer releases so the updater never silently downgrades Minecraft.
         if old_mc in candidates:
             candidates = candidates[:candidates.index(old_mc) + 1]
+        else:
+            raise SystemExit("ERROR: Current Minecraft version {} is missing from Modrinth's release list.".format(old_mc))
 
-        chosen_mc = None
-        chosen_versions = {}
+        selected_mc = None
+        selected_versions = {}
+        selected_loader = None
+
+        # A candidate is accepted only when EVERY mod has a Fabric release for it
+        # and Fabric itself publishes a loader build for that Minecraft version.
         for candidate in candidates:
-            resolved = {}
-            compatible = True
-            for project_id, info in projects.items():
-                ptype = info["project"].get("project_type")
-                if ptype not in ("mod", "resourcepack", "shader"):
-                    continue
-                new_version = latest_project_version(project_id, candidate, ptype)
-                if not new_version or not primary_file(new_version):
-                    compatible = False
+            candidate_versions = {}
+            all_mods_compatible = True
+            for project_id, info in mod_projects.items():
+                version = get_project_version(project_id, candidate, "mod")
+                if not version or not choose_file(version, info["files"][0].get("path", "")):
+                    all_mods_compatible = False
                     break
-                resolved[project_id] = new_version
-            if compatible:
-                chosen_mc = candidate
-                chosen_versions = resolved
-                break
+                candidate_versions[project_id] = version
 
-        if not chosen_mc:
-            raise SystemExit("ERROR: No Minecraft release was found that all verified Modrinth projects support.")
+            if not all_mods_compatible:
+                continue
 
-        # Pick the newest Fabric Loader release for the selected Minecraft version.
-        loader_versions = get_json(f"{META}/versions/loader/{urllib.parse.quote(chosen_mc, safe='')}")
-        if not loader_versions:
-            raise SystemExit(f"ERROR: Fabric has no loader build for Minecraft {chosen_mc}.")
-        loader_version = loader_versions[0]["loader"]["version"]
+            loader = compatible_fabric_loader(candidate)
+            if not loader:
+                continue
 
-        changed = []
-        for project_id, new_version in chosen_versions.items():
-            new_file = primary_file(new_version)
+            # Update Modrinth-hosted resource packs and shaders when a matching
+            # release exists. They do not block a Minecraft version supported by
+            # every mod; unsupported/unlisted assets remain untouched.
+            for project_id, info in projects.items():
+                if info["type"] not in ("resourcepack", "shader"):
+                    continue
+                asset_version = get_project_version(project_id, candidate, info["type"])
+                if asset_version and choose_file(asset_version, info["files"][0].get("path", "")):
+                    candidate_versions[project_id] = asset_version
+
+            selected_mc = candidate
+            selected_versions = candidate_versions
+            selected_loader = loader
+            break
+
+        if not selected_mc:
+            raise SystemExit("ERROR: No newer-or-current Minecraft release is supported by every identified Fabric mod and Fabric Loader.")
+
+        updated = []
+        for project_id, version in selected_versions.items():
             info = projects[project_id]
-            for item in info["paths"]:
-                old_name = item.get("path", "").rsplit("/", 1)[-1]
-                new_name = new_file.get("filename") or old_name
-                parent = item.get("path", "").rsplit("/", 1)[0] if "/" in item.get("path", "") else ""
-                item["path"] = (parent + "/" if parent else "") + new_name
-                item["hashes"] = new_file.get("hashes", {})
-                item["downloads"] = [new_file["url"]] if new_file.get("url") else item.get("downloads", [])
-                changed.append((old_name, new_name, info["project"].get("title", project_id)))
+            for item in info["files"]:
+                old_path = item.get("path", "")
+                new_file = choose_file(version, old_path)
+                if not new_file or not new_file.get("url") or not new_file.get("hashes", {}).get("sha1"):
+                    if info["type"] == "mod":
+                        raise SystemExit("ERROR: Modrinth returned an incomplete file record for {}.".format(info["title"]))
+                    continue
 
-        dependencies["minecraft"] = chosen_mc
-        dependencies["fabric-loader"] = loader_version
+                parent = old_path.rsplit("/", 1)[0] if "/" in old_path else ""
+                filename = new_file.get("filename") or Path(old_path).name
+                item["path"] = (parent + "/" if parent else "") + filename
+                item["hashes"] = new_file["hashes"]
+                item["downloads"] = [new_file["url"]]
+                if new_file.get("size") is not None:
+                    item["fileSize"] = new_file["size"]
+                updated.append((info["title"], old_path, item["path"]))
 
-        # Rebuild the archive with only its index changed; all overrides and other
-        # archive entries are copied byte-for-byte.
-        index_bytes = (json.dumps(index, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        fd, temp_name = tempfile.mkstemp(suffix=".mrpack", dir=str(PACK.parent))
+        dependencies["minecraft"] = selected_mc
+        dependencies["fabric-loader"] = selected_loader
+
+        # Rebuild transactionally: all overrides and non-index archive members
+        # are copied unchanged; only the manifest is rewritten.
+        manifest = (json.dumps(index, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        fd, temp_path = tempfile.mkstemp(suffix=".mrpack", dir=str(PACK.parent))
         os.close(fd)
         try:
-            with zipfile.ZipFile(temp_name, "w") as target:
-                for entry in source.infolist():
-                    data = index_bytes if entry.filename == "modrinth.index.json" else source.read(entry.filename)
-                    target.writestr(entry, data)
-            shutil.move(temp_name, PACK)
+            with zipfile.ZipFile(temp_path, "w") as output:
+                for entry in archive.infolist():
+                    payload = manifest if entry.filename == "modrinth.index.json" else archive.read(entry.filename)
+                    output.writestr(entry, payload)
+            # Validate the rebuilt archive before replacing the original.
+            with zipfile.ZipFile(temp_path, "r") as check:
+                if check.testzip() is not None:
+                    raise SystemExit("ERROR: Rebuilt modpack failed ZIP integrity validation.")
+                json.loads(check.read("modrinth.index.json").decode("utf-8"))
+            shutil.move(temp_path, PACK)
         finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
 
-    print(f"Updated Minecraft: {old_mc} -> {chosen_mc}")
-    print(f"Updated Fabric Loader: {loader_version}")
-    print(f"Updated {len(changed)} indexed Modrinth file(s).")
-    for old_name, new_name, title in changed:
-        print(f" - {title}: {old_name} -> {new_name}")
-    if skipped_assets:
-        print("NOTICE: These non-Modrinth or unverified resource/shader files were preserved:")
-        for path in skipped_assets:
+    print("Minecraft: {} -> {}".format(old_mc, selected_mc))
+    print("Fabric Loader: {}".format(selected_loader))
+    print("Updated {} Modrinth file(s):".format(len(updated)))
+    for title, old_path, new_path in updated:
+        print(" - {}: {} -> {}".format(title, old_path, new_path))
+    if preserved_assets:
+        print("Preserved assets that could not be resolved on Modrinth:")
+        for path in preserved_assets:
             print(" - " + path)
-    if not changed and chosen_mc == old_mc:
-        print("No compatible Modrinth updates were available.")
+    if selected_mc == old_mc and not updated:
+        print("The pack is already current for its mutually compatible Minecraft/Fabric versions.")
 
 
 if __name__ == "__main__":
